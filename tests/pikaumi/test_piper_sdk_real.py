@@ -19,7 +19,6 @@ from pikaumi.calibration.deployment import load_table_calibration
 from pikaumi.cli import main
 from pikaumi.config import PACKAGE_DIR
 from pikaumi.dataset.raw import generate_synthetic_bimanual_dataset
-from pikaumi.dataset.umi_delta import compute_umi_delta_tensors
 from pikaumi.real.base import ArmStateMode
 from pikaumi.real.piper_driver import (
     MockPiperSdkArm,
@@ -467,18 +466,14 @@ def test_flow2_live_teleop_retargeting_udp_and_safety_faults(tmp_path: Path) -> 
 
 
 def test_flow3_policy_bridge_11d_state_http_chunking_and_rpc_fault(tmp_path: Path) -> None:
-    # 1. Verify build_umi_observation_state_11d matches compute_umi_delta_tensors bit-for-bit
+    # 1. Verify the legacy RPC observation layout independently of the offline exporter.
     left_p = np.array([0.15, 0.22, 0.30, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
     right_p = np.array([0.18, -0.20, 0.28, 0.0, 0.0, math.sin(0.2), math.cos(0.2)], dtype=np.float64)
     st_single = build_umi_observation_state_11d(left_p, right_p, 0.075, 0.042)
-    st_batch, _ = compute_umi_delta_tensors(
-        np.stack([left_p, left_p], axis=0),
-        np.stack([right_p, right_p], axis=0),
-        np.array([0.075, 0.075]),
-        np.array([0.042, 0.042]),
+    c, s = math.cos(0.4), math.sin(0.4)
+    np.testing.assert_allclose(
+        st_single, [0.03, -0.42, -0.02, c, s, 0.0, -s, c, 0.0, 0.075, 0.042], atol=1e-6
     )
-    assert st_single.shape == (11,)
-    assert np.allclose(st_single, st_batch[0], atol=1e-6)
 
     # 2. Spin up local loopback HTTP JSON policy server returning 4-step action chunks
     received_obs: list[dict[str, Any]] = []

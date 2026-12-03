@@ -51,7 +51,7 @@ Hệ thống chia việc hiệu chuẩn thành **5 tầng độc lập**. Tầng
 
 ### Tầng 1: Kiểm định Vive Lighthouse & Tracker (`vive.py`)
 - **Mục tiêu:** Đảm bảo 2 đèn Lighthouse định vị ổn định, không bị nhiễu phản xạ gương/kính và không mất tracking.
-- **Cách thực hiện:** Đặt 2 tay cầm Pika đứng yên trên bàn thu, chạy `./pika sensors` (1 phiên duy nhất) rồi kiểm tra bằng `./pika status --check-streams`. Nếu vừa di chuyển chân đế Lighthouse, chạy `survive-cli --force-calibrate` (khi không chạy `sensors`).
+- **Cách thực hiện:** Đặt 2 tay cầm Pika đứng yên trên bàn thu, chạy `./pika sensors` (1 phiên duy nhất) rồi kiểm tra bằng `./pika status --check-streams`. Nếu vừa di chuyển chân đế Lighthouse, dừng `sensors` rồi chạy [lệnh hiệu chuẩn Vive trong container](../README.md#layer-1--vive-lighthouse--tracker-stability).
 - **Cổng kiểm định (Gate) trong [`evaluate_stationary_vive_window`](../src/pikaumi/calibration/vive.py):**
   - Tỷ lệ khung hình `accurate == True` phải đạt **100%**.
   - Độ rung vị trí (jitter): $\sigma_{\text{pos}} \le 1.5\text{ mm}$.
@@ -218,8 +218,8 @@ Tại sao **không nên** giải IK từng khung hình độc lập (frame-by-fr
     $$\text{action}[t] = \text{state}[t+1] \quad (\text{mục tiêu góc khớp + độ mở hàm ở bước kế tiếp})$$
 
 #### Nhánh B — Xuất dữ liệu VLA dạng **UMI-Delta** (`--format umi-delta`)
-Dùng khi bạn muốn huấn luyện các mô hình VLA như $\pi_{0.5}$ hoặc VISTA mà **không phụ thuộc vào tọa độ Vive hay vị trí đặt bàn** ([`umi_delta.py`](../src/pikaumi/dataset/umi_delta.py)):
-- **`observation.state` (11D — bất biến với hệ Vive):** Tư thế tay Phải đo trong hệ tay Trái ${}^L T_R(t) = (T_L(t))^{-1} T_R(t)$ dưới dạng `[x, y, z, rot_col0 (3), rot_col1 (3)]` + 2 độ mở hàm `[w_L(t), w_R(t)]`.
+Dùng nhánh này để huấn luyện VLA như $\pi_{0.5}$ hoặc VISTA với pose TCP đã hiệu chuẩn về cùng hệ mặt bàn ([`umi_delta.py`](../src/pikaumi/dataset/umi_delta.py)).
+- **`observation.state` (14D)** ghép tay trái rồi tay phải, mỗi tay gồm `[x_m, y_m, z_m, rx_rad, ry_rad, rz_rad, width_m]` tại thời điểm $t$. Ba thành phần xoay là rotation vector theo hệ mặt bàn.
 - **`action` (14D — Trái `[0:7]` trước, Phải `[7:14]` sau):** Độ dịch chuyển cục bộ trong chính hệ TCP tại thời điểm $t$:
   $$\Delta T_t = (T(t))^{-1} T(t+1) \longrightarrow [\Delta x, \Delta y, \Delta z, r_x, r_y, r_z] \quad \text{và} \quad w(t+1)\;(\text{mét})$$
 - *Lưu ý bắt buộc khi huấn luyện VLA:* Luôn đặt `--policy.use_delta_action=false`, `use_corr_state=false`, `enable_fisheye=False`, chia train/val theo nguyên `episodeN` gốc (`pika_source_reports.json`), và cắt `chunk_size - 1` khung hình cuối cho `PI05Policy`.
@@ -274,8 +274,8 @@ Khi trình bày với người khác, bạn chỉ cần tóm gọn bằng 4 câu
 ./pika convert data/pika_curated --output-dir data/joints_piper_pika --format robot-joints --robot piper_pika --solver cstro
 ./pika dataset export data/joints_piper_pika --format lerobot-v3 --output-dir data/lerobot_piper_pika
 
-# Nhánh B: Dữ liệu VLA UMI-Delta (11D state / 14D TCP-local delta)
-./pika convert data/pika_curated --output-dir data/umi_delta --format umi-delta
+# Nhánh B: Dữ liệu VLA UMI-Delta (14D state / 14D TCP-local delta)
+./pika convert data/pika_curated --output-dir data/umi_delta_state14d --format umi-delta
 
 # --- PHA 5: KIỂM TRA 3D & AN TOÀN TRƯỚC KHI CHẠY THẬT ---
 ./pika replay-joints data/joints_piper_pika --episode 0 --output-dir outputs/replay_check

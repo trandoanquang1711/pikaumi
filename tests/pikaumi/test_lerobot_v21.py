@@ -86,3 +86,66 @@ def test_convert_v21_cli_and_schema(tmp_path: Path) -> None:
     assert (out_dir / "meta" / "episodes_stats.jsonl").is_file()
     assert (out_dir / "meta" / "abs_action_norm_stats.json").is_file()
     assert (out_dir / "pika_source_reports.json").is_file()
+
+
+def test_convert_v21_keeps_head_at_60hz_and_splits_camera_gaps(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    av = pytest.importorskip("av")
+    raw = tmp_path / "raw"
+    episode = raw / "episode0"
+    _write_synthetic_raw_episode(episode, n_steps=24, fps=60)
+    head = episode / "camera" / "color" / "headCamera"
+    head.mkdir()
+    for tick in (0, 2, 4, 6, 12, 14, 16, 18, 20, 22):
+        ts = f"{1000.0 + tick / 60:.6f}"
+        assert cv2.imwrite(str(head / f"{ts}.jpg"), np.full((48, 64, 3), tick * 10, dtype=np.uint8))
+
+    out = tmp_path / "joint"
+    assert main([
+        "convert-v21", str(raw), "--output-dir", str(out), "--fps", "60",
+        "--include-head", "--min-segment-seconds", "0.1", "--workers", "1",
+    ]) == 0
+    info = json.loads((out / "meta/info.json").read_text())
+    report = json.loads((out / "pika_source_reports.json").read_text())
+    head_key = "observation.images.head"
+    assert info["total_episodes"] == 2 and info["total_videos"] == 6
+    assert info["features"][head_key]["shape"] == [3, 48, 64]
+    assert info["features"][head_key]["info"]["video.fps"] == 60
+    previous_end = None
+    for segment in report["episodes"]:
+        idx, n = segment["episode_index"], segment["num_frames"]
+        with np.load(out / segment["head_sync"]["timestamps_path"]) as stamps:
+            times = stamps["timestamp_ns"]
+            head_stamps = stamps["head_timestamp_ns"]
+            assert len(times) == n
+            assert np.all((times >= head_stamps) & (times - head_stamps <= 40_000_000))
+            for camera in ("left_wrist", "right_wrist", "head"):
+                assert np.all(np.diff(stamps[f"{camera}_timestamp_ns"]) >= 0)
+            assert np.any(np.diff(head_stamps) == 0)
+            if previous_end is not None:
+                assert times[0] - previous_end > 40_000_000
+            previous_end = times[-1]
+        path = out / info["video_path"].format(episode_chunk=0, video_key=head_key, episode_index=idx)
+        with av.open(path) as video:
+            stream = video.streams.video[0]
+            assert stream.average_rate == 60 and stream.frames == n
+
+
+def test_convert_v21_failed_export_keeps_empty_destination(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("av")
+    raw = tmp_path / "raw"
+    episode = raw / "episode0"
+    _write_synthetic_raw_episode(episode, n_steps=10)
+    wrist = episode / "camera/color/pikaFisheyeCamera_r"
+    assert cv2.imwrite(str(sorted(wrist.glob("*.jpg"))[4]), np.zeros((48, 64, 3), dtype=np.uint8))
+
+    out = tmp_path / "joint"
+    out.mkdir()
+    with pytest.raises(ValueError, match="resolution changed"):
+        main([
+            "convert-v21", str(raw), "--output-dir", str(out),
+            "--min-segment-seconds", "0.2", "--workers", "1",
+        ])
+    assert not list(out.iterdir())
+    assert not list(tmp_path.glob(".pika-export-*"))

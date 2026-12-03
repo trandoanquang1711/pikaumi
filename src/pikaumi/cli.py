@@ -208,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--output-dir", required=True)
 
     # --- convert ---
-    p_conv = sub.add_parser("convert", help="Convert pika_raw dataset to umi-delta (11D/14D VLA) or <robot>-joints")
+    p_conv = sub.add_parser("convert", help="Convert pika_raw dataset to umi-delta (14D/14D VLA) or <robot>-joints")
     p_conv.add_argument("dataset_dir")
     p_conv.add_argument("--output-dir", required=True)
     p_conv.add_argument("--format", choices=("robot-joints", "umi-delta"), default="robot-joints")
@@ -230,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_v21.add_argument("--retarget-mode", choices=("absolute-table", "relative-anchor"), default="absolute-table")
     p_v21.add_argument("--exclude", default="", help="Comma-separated raw episode IDs to skip (e.g. '18,62,63,64')")
     p_v21.add_argument("--fps", type=int, default=30)
+    p_v21.add_argument("--include-head", action="store_true", help="Include the timestamp-aligned head RGB camera")
     p_v21.add_argument("--min-segment-seconds", type=float, default=1.0)
     p_v21.add_argument("--workers", type=int, default=8, help="Parallel worker processes (default: 8)")
     p_v21.add_argument("--require-physical-table", action="store_true", help="Require verified physical table calibration")
@@ -450,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
             require_physical_table=bool(args.require_physical_table),
             table_calib_path=Path(args.table_calib) if args.table_calib else None,
             default_task=args.task,
+            include_head=args.include_head,
         )
         return 0
 

@@ -37,10 +37,9 @@ def build_umi_observation_state_11d(
     left_width_m: float,
     right_width_m: float,
 ) -> np.ndarray:
-    """Build exact `GEMINI.md` 11D `observation.state` (Left-before-Right).
+    """Build the 11D `observation.state` used by the legacy policy RPC protocol.
 
     Layout: Right TCP in Left TCP frame `[x, y, z (m), rot_col0 (3), rot_col1 (3), left_w_m, right_w_m]`.
-    Matches `compute_umi_delta_tensors` in `pikaumi.dataset.umi_delta` bit-for-bit.
     """
     T_l = pose7_to_mat(left_tcp_pose7)
     T_r = pose7_to_mat(right_tcp_pose7)

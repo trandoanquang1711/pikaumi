@@ -6,13 +6,13 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 from scipy.spatial.transform import Rotation
 
 from pikaumi.cli import main
 from pikaumi.dataset import (
     analyze_dataset_direction,
     curate_dataset,
-    export_umi_delta,
     extract_episode_tcp_targets,
     generate_synthetic_bimanual_dataset,
     merge_datasets,
@@ -51,19 +51,28 @@ def test_validate_direction_curate_and_merge(tmp_path: Path) -> None:
     assert prov["num_episodes"] == 6
 
 
-def test_umi_delta_contract_matches_gemini_md(tmp_path: Path) -> None:
+def test_umi_delta_exports_table_tcp_state_and_local_delta(tmp_path: Path) -> None:
     raw_dir = generate_synthetic_bimanual_dataset(
         tmp_path / "raw_clean",
         num_episodes=4,
         frames_per_episode=30,
     )
+    raw_info_path = raw_dir / "meta" / "info.json"
+    raw_info = json.loads(raw_info_path.read_text(encoding="utf-8"))
+    raw_info["calibration"]["T_table_vive"] = [
+        0.12, -0.08, 0.05, *Rotation.from_euler("z", 0.4).as_quat().tolist()
+    ]
+    raw_info_path.write_text(json.dumps(raw_info), encoding="utf-8")
     umi_dir = tmp_path / "umi_delta_out"
     rc = main(["convert", str(raw_dir), "--output-dir", str(umi_dir), "--format", "umi-delta"])
     assert rc == 0
 
     info = json.loads((umi_dir / "meta" / "info.json").read_text(encoding="utf-8"))
-    assert info["features"]["observation.state"]["shape"] == [11]
+    assert info["state_layout"] == "dual_tcp_table_xyz_rotvec_width"
+    assert info["features"]["observation.state"]["shape"] == [14]
     assert info["features"]["action"]["shape"] == [14]
+    with pytest.raises(FileExistsError, match="new or empty"):
+        main(["convert", str(raw_dir), "--output-dir", str(umi_dir), "--format", "umi-delta"])
 
     reports = json.loads((umi_dir / "meta" / "pika_source_reports.json").read_text(encoding="utf-8"))
     flags = reports["mandatory_trainer_flags"]
@@ -75,21 +84,35 @@ def test_umi_delta_contract_matches_gemini_md(tmp_path: Path) -> None:
     # Verify exact mathematical identity: integrating TCP-local action delta at t recovers TCP at t+1!
     tcp_by_side, widths_by_side, _ = extract_episode_tcp_targets(raw_dir, 0)
     with np.load(umi_dir / "data" / "episode_000000.npz") as z:
-        state_11d = z["observation_state"]
+        state_14d = z["observation_state"]
         action_14d = z["action"]
 
-    assert state_11d.shape == (29, 11)
+    assert state_14d.shape == (29, 14)
     assert action_14d.shape == (29, 14)
+
+    parquet_path = umi_dir / "data" / "chunk-000" / "episode_000000.parquet"
+    if parquet_path.is_file():
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(parquet_path)
+        for col, expected in (("observation.state", state_14d), ("action", action_14d)):
+            values = table[col].combine_chunks()
+            assert values.type == pa.list_(pa.float32(), 14)
+            np.testing.assert_array_equal(values.values.to_numpy().reshape(-1, 14), expected)
 
     for t in range(29):
         T_l_t = pose7_to_mat(tcp_by_side["left"][t])
         T_r_t = pose7_to_mat(tcp_by_side["right"][t])
-        T_rel = np.linalg.inv(T_l_t) @ T_r_t
-        assert np.allclose(state_11d[t, 0:3], T_rel[:3, 3], atol=1e-6)
-        assert np.allclose(state_11d[t, 3:6], T_rel[:3, 0], atol=1e-6)
-        assert np.allclose(state_11d[t, 6:9], T_rel[:3, 1], atol=1e-6)
-        assert np.isclose(state_11d[t, 9], widths_by_side["left"][t], atol=1e-6)
-        assert np.isclose(state_11d[t, 10], widths_by_side["right"][t], atol=1e-6)
+        for side, offset, transform in (("left", 0, T_l_t), ("right", 7, T_r_t)):
+            xyz, rotvec, width = (
+                state_14d[t, offset : offset + 3],
+                state_14d[t, offset + 3 : offset + 6],
+                state_14d[t, offset + 6],
+            )
+            np.testing.assert_allclose(xyz, transform[:3, 3], atol=1e-6)
+            np.testing.assert_allclose(Rotation.from_rotvec(rotvec).as_matrix(), transform[:3, :3], atol=1e-6)
+            assert np.isclose(width, widths_by_side[side][t], atol=1e-6)
 
         # Left local delta integration
         T_delta_l = np.eye(4)

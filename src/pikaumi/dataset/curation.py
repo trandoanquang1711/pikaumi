@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from pikaumi.config import save_json_atomic
@@ -15,6 +18,21 @@ from pikaumi.dataset.raw import (
     load_episode_raw,
     write_episode_table,
 )
+
+
+@contextmanager
+def stage_dataset_output(output_dir: Path) -> Iterator[Path]:
+    """Publish a complete dataset to a new or empty destination on the same filesystem."""
+    if output_dir.is_symlink() or (
+        output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir()))
+    ):
+        raise FileExistsError(f"Choose a new or empty dataset output directory: {output_dir}")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".pika-export-", dir=output_dir.parent) as temp:
+        staged = Path(temp) / "dataset"
+        staged.mkdir()
+        yield staged
+        staged.rename(output_dir)
 
 
 def _link_or_copy(src: Path, dst: Path) -> None:

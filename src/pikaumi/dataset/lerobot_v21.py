@@ -5,6 +5,7 @@ causal L-R wrist camera pair alignment, contiguous valid tracking segmentation, 
 bimanual IK to produce a strict LeRobot v2.1 dataset:
   - `data/chunk-000/episode_XXXXXX.parquet` (HuggingFace `FixedSizeList<float32>[D]`)
   - `videos/chunk-000/observation.images.{left_wrist,right_wrist}/episode_XXXXXX.mp4` (H.264 `yuv420p`)
+  - With `--include-head`, a synchronized `observation.images.head` video and source timestamps per episode.
   - `meta/{info.json,tasks.jsonl,episodes.jsonl,episodes_stats.jsonl,stats.json,abs_action_norm_stats.json}`
   - `pika_source_reports.json`
 """
@@ -27,6 +28,7 @@ from scipy.spatial.transform import Rotation
 from pikaumi.calibration.deployment import load_table_calibration
 from pikaumi.config import save_json_atomic
 from pikaumi.dataset.canonical import pack_canonical_joint_vector
+from pikaumi.dataset.curation import stage_dataset_output
 from pikaumi.dataset.raw import (
     _align_causal_wrist_pair,
     _infer_distance_to_meters,
@@ -41,6 +43,11 @@ from pikaumi.dataset.screening import solve_episode_with_method
 from pikaumi.retargeting.pika_to_robot import map_table_tcp_to_robot_ee
 from pikaumi.robots.registry import RobotProfile, load_robot_profile
 from pikaumi.robots.utils import mat_to_pose7, pose7_to_mat
+
+
+_WRIST_VIDEO_KEYS = ("observation.images.left_wrist", "observation.images.right_wrist")
+_HEAD_VIDEO_KEY = "observation.images.head"
+_HEAD_SYNC_TOLERANCE_NS = 40_000_000
 
 
 def v21_joint_feature_names(profile: RobotProfile) -> list[str]:
@@ -160,6 +167,8 @@ def _encode_h264_and_sample_stats(
             bgr = first_bgr if i == 0 else cv2.imread(str(fp))
             if bgr is None:
                 raise RuntimeError(f"Failed to read image: {fp}")
+            if bgr.shape[:2] != (h, w):
+                raise ValueError(f"Image resolution changed within the video at {fp}")
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             if i in sample_indices:
                 sampled_rgb.append(rgb[::spatial_stride, ::spatial_stride, :].astype(np.float32) / 255.0)
@@ -181,6 +190,8 @@ def _read_raw_episode_resampled(
     cal: dict[str, Any],
     fps: int,
     default_task: str = "bimanual manipulation",
+    *,
+    include_head: bool = False,
 ) -> dict[str, Any]:
     """Read raw Pika episode with causal L-R wrist alignment & padded tracking validity."""
     pose_l_dir = ep_dir / "localization" / "pose" / "pika_l"
@@ -203,6 +214,13 @@ def _read_raw_episode_resampled(
     grip_r_items = _numeric_timestamp_files(grip_r_dir, {".json"})
     cam_l_items = _numeric_timestamp_files(cam_l_dir, {".jpg", ".jpeg", ".png"})
     cam_r_items = _numeric_timestamp_files(cam_r_dir, {".jpg", ".jpeg", ".png"})
+    for stream, items in (
+        (pose_l_dir, pose_l_items), (pose_r_dir, pose_r_items),
+        (grip_l_dir, grip_l_items), (grip_r_dir, grip_r_items),
+        (cam_l_dir, cam_l_items), (cam_r_dir, cam_r_items),
+    ):
+        if not items:
+            raise ValueError(f"No timestamped samples in {stream}")
 
     t0_dec = pose_l_items[0][0]
 
@@ -245,12 +263,18 @@ def _read_raw_episode_resampled(
     t_start = max(ts_pl[0], ts_pr[0], ts_gl[0], ts_gr[0], ts_cl[0], ts_cr[0])
     t_end = min(ts_pl[-1], ts_pr[-1], ts_gl[-1], ts_gr[-1], ts_cl[-1], ts_cr[-1])
     grid = np.arange(t_start, t_end + 1e-9, 1.0 / float(fps), dtype=np.float64)
+    if not len(grid):
+        raise ValueError(f"No overlapping wrist, pose and gripper timestamps in {ep_dir}")
 
     def _asof(src_ts: np.ndarray, arr: np.ndarray) -> np.ndarray:
         idx = np.clip(np.searchsorted(src_ts, grid, side="right") - 1, 0, len(src_ts) - 1)
         return arr[idx]
 
     idx_cl, idx_cr = _align_causal_wrist_pair(ts_cl, ts_cr, grid, max_age_s=0.040)
+    if include_head:
+        # Skew minimization can step back one frame when the other camera stalls.
+        idx_cl = np.maximum.accumulate(idx_cl)
+        idx_cr = np.maximum.accumulate(idx_cr)
     skew_ms = np.abs(ts_cl[idx_cl] - ts_cr[idx_cr]) * 1000.0
 
     p7_l_g = _asof(ts_pl, p7_l)
@@ -270,7 +294,7 @@ def _read_raw_episode_resampled(
         tcp_l[i] = mat_to_pose7(T_tv @ pose7_to_mat(p7_l_g[i]) @ T_tr_tcp_l)
         tcp_r[i] = mat_to_pose7(T_tv @ pose7_to_mat(p7_r_g[i]) @ T_tr_tcp_r)
 
-    return {
+    result = {
         "task": ep_task,
         "grid_s": grid - grid[0],
         "tcp_table": {"left": tcp_l, "right": tcp_r},
@@ -280,6 +304,42 @@ def _read_raw_episode_resampled(
         "cam_r_paths": [cam_r_items[int(i)][1] for i in idx_cr],
         "max_cam_skew_ms": float(np.max(skew_ms)),
     }
+    if include_head:
+        head_items = _numeric_timestamp_files(
+            ep_dir / "camera" / "color" / "headCamera", {".jpg", ".jpeg", ".png"}
+        )
+        head_ns = np.array([int(ts * 1_000_000_000) for ts, _ in head_items], dtype=np.int64)
+        if len(head_ns) < 2 or np.any(np.diff(head_ns) <= 0):
+            raise ValueError(f"Expected at least two distinct, increasing head RGB timestamps in {ep_dir}")
+        grid_ns = int(t0_dec * 1_000_000_000) + np.rint(grid * 1e9).astype(np.int64)
+        left_ns = np.array([int(cam_l_items[i][0] * 1_000_000_000) for i in idx_cl], dtype=np.int64)
+        right_ns = np.array([int(cam_r_items[i][0] * 1_000_000_000) for i in idx_cr], dtype=np.int64)
+        peer_ns = left_ns + (right_ns - left_ns) // 2
+        latest = np.searchsorted(head_ns, grid_ns, side="right") - 1
+        upper = np.searchsorted(head_ns, peer_ns)
+        lower = (upper - 1).clip(0, len(head_ns) - 1)
+        upper = upper.clip(0, len(head_ns) - 1)
+        nearest = np.where(
+            np.abs(head_ns[upper] - peer_ns) < np.abs(head_ns[lower] - peer_ns), upper, lower
+        )
+        head_idx = np.minimum(nearest, latest).clip(0)
+        head_idx = np.where(grid_ns - head_ns[head_idx] > _HEAD_SYNC_TOLERANCE_NS, latest.clip(0), head_idx)
+        head_idx = np.maximum.accumulate(head_idx)
+        camera_ns = np.column_stack((left_ns, right_ns, head_ns[head_idx]))
+        ages = grid_ns[:, None] - camera_ns
+        valid_images = (
+            (latest >= 0)
+            & np.all((ages >= 0) & (ages <= _HEAD_SYNC_TOLERANCE_NS), axis=1)
+            & (np.ptp(camera_ns, axis=1) <= _HEAD_SYNC_TOLERANCE_NS)
+        )
+        result.update(
+            valid_mask=result["valid_mask"] & valid_images,
+            cam_head_paths=[head_items[i][1] for i in head_idx],
+            camera_timestamps_ns=camera_ns,
+            grid_timestamps_ns=grid_ns,
+            invalid_image_samples=int(np.count_nonzero(~valid_images)),
+        )
+    return result
 
 
 def _process_one_episode(task_args: tuple[Any, ...]) -> list[dict[str, Any]]:
@@ -296,6 +356,7 @@ def _process_one_episode(task_args: tuple[Any, ...]) -> list[dict[str, Any]]:
         fps,
         min_seg_transitions,
         default_task,
+        include_head,
     ) = task_args
     t_wall0 = time.perf_counter()
     cv2.setNumThreads(1)
@@ -310,7 +371,10 @@ def _process_one_episode(task_args: tuple[Any, ...]) -> list[dict[str, Any]]:
         require_physical=bool(require_physical),
     )
 
-    raw = _read_raw_episode_resampled(ep_dir, cal, fps=fps, default_task=default_task)
+    raw = _read_raw_episode_resampled(ep_dir, cal, fps=fps, default_task=default_task, include_head=include_head)
+    cameras = dict(zip(_WRIST_VIDEO_KEYS, (raw["cam_l_paths"], raw["cam_r_paths"]), strict=True))
+    if include_head:
+        cameras[_HEAD_VIDEO_KEY] = raw["cam_head_paths"]
     min_pose_samples = max(2, int(min_seg_transitions) + 1)
     all_runs = contiguous_valid_runs(raw["valid_mask"], min_len=2)
     runs = [r for r in all_runs if (r[1] - r[0]) >= min_pose_samples]
@@ -356,18 +420,14 @@ def _process_one_episode(task_args: tuple[Any, ...]) -> list[dict[str, Any]]:
         assert n_frames == (b - a - 1) and n_frames >= min_seg_transitions
         assert np.all(np.isfinite(state_j)) and np.all(np.isfinite(action_j))
 
-        stage_l = staging_dir / f"{ep_dir.name}_seg{seg_idx:02d}_left.mp4"
-        stage_r = staging_dir / f"{ep_dir.name}_seg{seg_idx:02d}_right.mp4"
-
-        img_stats_l, img_samp_l, hw_l = _encode_h264_and_sample_stats(
-            raw["cam_l_paths"][a : b - 1], stage_l, fps=fps
-        )
-        img_stats_r, img_samp_r, hw_r = _encode_h264_and_sample_stats(
-            raw["cam_r_paths"][a : b - 1], stage_r, fps=fps
-        )
-
-        g_idx_l = np.unique(np.linspace(0, len(img_samp_l) - 1, min(len(img_samp_l), 15), dtype=int))
-        g_idx_r = np.unique(np.linspace(0, len(img_samp_r) - 1, min(len(img_samp_r), 15), dtype=int))
+        camera_outputs = {}
+        for key, paths in cameras.items():
+            stage_path = staging_dir / f"{ep_dir.name}_seg{seg_idx:02d}_{key.rsplit('.', 1)[-1]}.mp4"
+            stats, samples, size = _encode_h264_and_sample_stats(paths[a : b - 1], stage_path, fps=fps)
+            sample_indices = np.unique(np.linspace(0, len(samples) - 1, min(len(samples), 15), dtype=int))
+            camera_outputs[key] = {
+                "path": str(stage_path), "stats": stats, "samples": samples[sample_indices], "size": size
+            }
 
         ik_metrics: dict[str, float] = {}
         for side in prof.active_sides:
@@ -388,18 +448,26 @@ def _process_one_episode(task_args: tuple[Any, ...]) -> list[dict[str, Any]]:
                 "max_cam_skew_ms": round(raw["max_cam_skew_ms"], 3),
                 "state": state_j,
                 "action": action_j,
-                "stage_mp4_l": str(stage_l),
-                "stage_mp4_r": str(stage_r),
-                "img_hw_l": hw_l,
-                "img_hw_r": hw_r,
-                "img_stats_l": img_stats_l,
-                "img_stats_r": img_stats_r,
-                "img_global_l": img_samp_l[g_idx_l],
-                "img_global_r": img_samp_r[g_idx_r],
+                "cameras": camera_outputs,
                 "ik_metrics": ik_metrics,
                 "elapsed_s": round(time.perf_counter() - t_wall0, 2),
             }
         )
+        if include_head:
+            camera_ns = raw["camera_timestamps_ns"][a : b - 1]
+            grid_ns = raw["grid_timestamps_ns"][a : b - 1]
+            segments_out[-1]["head_sync"] = {
+                "invalid_image_samples_in_source": raw["invalid_image_samples"],
+                "max_skew_ms": float(np.ptp(camera_ns, axis=1).max()) / 1e6,
+                "max_head_age_ms": float((grid_ns - camera_ns[:, 2]).max()) / 1e6,
+                "unique_head_frames": int(len(np.unique(camera_ns[:, 2]))),
+            }
+            segments_out[-1]["camera_timestamps"] = {
+                "timestamp_ns": grid_ns,
+                "left_wrist_timestamp_ns": camera_ns[:, 0],
+                "right_wrist_timestamp_ns": camera_ns[:, 1],
+                "head_timestamp_ns": camera_ns[:, 2],
+            }
 
     return segments_out
 
@@ -419,14 +487,52 @@ def export_raw_to_lerobot_v21(
     require_physical_table: bool = False,
     table_calib_path: Path | None = None,
     default_task: str = "bimanual manipulation",
+    include_head: bool = False,
 ) -> dict[str, Any]:
     """Export raw Dual Pika episodes (`episodeN/`) to a strict LeRobot v2.1 joint-action dataset."""
+    if fps <= 0:
+        raise ValueError(f"fps must be positive, got {fps}")
+    if not math.isfinite(min_segment_seconds) or min_segment_seconds < 0:
+        raise ValueError("min_segment_seconds must be finite and nonnegative")
+    out_dir = Path(output_dir)
+    start = time.perf_counter()
+    with stage_dataset_output(out_dir) as staging:
+        result = _write_raw_to_lerobot_v21(
+            Path(raw_dir), staging, calibration_dir=calibration_dir, robot=robot,
+            solver=solver, retarget_mode=retarget_mode, exclude_ids=exclude_ids,
+            fps=fps, min_segment_seconds=min_segment_seconds, workers=workers,
+            require_physical_table=require_physical_table, table_calib_path=table_calib_path,
+            default_task=default_task, include_head=include_head,
+        )
+    elapsed = time.perf_counter() - start
+    print(
+        f"[DONE] Exported {result['total_episodes']} LeRobot v2.1 episode(s) "
+        f"({result['total_frames']} frames) to {out_dir} in {elapsed:.1f}s",
+        flush=True,
+    )
+    return {**result, "output_dir": str(out_dir), "elapsed_s": round(elapsed, 2)}
+
+
+def _write_raw_to_lerobot_v21(
+    raw_dir: Path,
+    out_dir: Path,
+    *,
+    calibration_dir: Path | None,
+    robot: str,
+    solver: str,
+    retarget_mode: str,
+    exclude_ids: set[int] | None,
+    fps: int,
+    min_segment_seconds: float,
+    workers: int,
+    require_physical_table: bool,
+    table_calib_path: Path | None,
+    default_task: str,
+    include_head: bool,
+) -> dict[str, Any]:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    t_start = time.perf_counter()
-    raw_dir = Path(raw_dir)
-    out_dir = Path(output_dir)
     excl = set(exclude_ids or set())
     min_seg_transitions = max(2, int(math.ceil(float(min_segment_seconds) * float(fps))))
 
@@ -451,7 +557,7 @@ def export_raw_to_lerobot_v21(
     cal_meta = default_calibration_metadata(calibration_dir)
 
     print(
-        f"[START] Exporting {len(kept_ep_dirs)}/{len(all_ep_dirs)} raw episodes -> {out_dir} "
+        f"[START] Exporting {len(kept_ep_dirs)}/{len(all_ep_dirs)} raw episodes "
         f"(robot={robot}, solver={solver}, excluded={sorted(excl)}, min_seg={min_segment_seconds:g}s, workers={workers})",
         flush=True,
     )
@@ -478,6 +584,7 @@ def export_raw_to_lerobot_v21(
             int(fps),
             min_seg_transitions,
             default_task,
+            include_head,
         )
         for raw_idx, ep_dir in enumerate(kept_ep_dirs)
     ]
@@ -511,25 +618,33 @@ def export_raw_to_lerobot_v21(
                         f"  [{done:3d}/{len(jobs)}] {r0['source_episode']} -> {len(segs)} seg(s) {lens}f ({r0['elapsed_s']}s)",
                         flush=True,
                     )
-        except Exception:
-            pool.shutdown(wait=False, cancel_futures=True)
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
             raise
         else:
             pool.shutdown(wait=True)
 
     ordered: list[dict[str, Any]] = []
+    camera_sizes = {
+        key: camera["size"] for key, camera in results_by_raw_idx[0][0]["cameras"].items()
+    }
     for raw_idx in range(len(jobs)):
         for seg in results_by_raw_idx[raw_idx]:
             ep_idx = len(ordered)
             seg["episode_index"] = ep_idx
             chunk_idx = ep_idx // 1000
             stem = f"episode_{ep_idx:06d}.mp4"
-            dst_l = out_dir / "videos" / f"chunk-{chunk_idx:03d}" / "observation.images.left_wrist" / stem
-            dst_r = out_dir / "videos" / f"chunk-{chunk_idx:03d}" / "observation.images.right_wrist" / stem
-            dst_l.parent.mkdir(parents=True, exist_ok=True)
-            dst_r.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(seg["stage_mp4_l"], dst_l)
-            os.replace(seg["stage_mp4_r"], dst_r)
+            for key, camera in seg["cameras"].items():
+                if camera["size"] != camera_sizes[key]:
+                    raise ValueError(f"Mixed image resolutions for {key}")
+                dst = out_dir / "videos" / f"chunk-{chunk_idx:03d}" / key / stem
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(camera["path"], dst)
+            if include_head:
+                provenance = out_dir / "provenance" / f"episode_{ep_idx:06d}_timestamps.npz"
+                provenance.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(provenance, **seg.pop("camera_timestamps"))
+                seg["head_sync"]["timestamps_path"] = provenance.relative_to(out_dir).as_posix()
             ordered.append(seg)
 
     staging_dir = out_dir / "videos" / "_staging"
@@ -548,8 +663,8 @@ def export_raw_to_lerobot_v21(
     all_eidx: list[np.ndarray] = []
     all_gidx: list[np.ndarray] = []
     all_tidx: list[np.ndarray] = []
-    all_img_l: list[np.ndarray] = []
-    all_img_r: list[np.ndarray] = []
+    video_keys = tuple(camera_sizes)
+    image_samples: dict[str, list[np.ndarray]] = {key: [] for key in video_keys}
 
     hf_meta = _hf_schema_metadata(dim)
     schema = pa.schema(
@@ -612,8 +727,7 @@ def export_raw_to_lerobot_v21(
             "episode_index": _vector_stats(ep_idx_arr),
             "index": _vector_stats(idx_arr),
             "task_index": _vector_stats(task_idx_arr),
-            "observation.images.left_wrist": res["img_stats_l"],
-            "observation.images.right_wrist": res["img_stats_r"],
+            **{key: res["cameras"][key]["stats"] for key in video_keys},
         }
         episodes_stats_lines.append(
             json.dumps({"episode_index": ep_idx, "stats": ep_stats}, ensure_ascii=False)
@@ -632,6 +746,7 @@ def export_raw_to_lerobot_v21(
                 "dropped_frames": res["dropped_frames"],
                 "max_cam_skew_ms": res["max_cam_skew_ms"],
                 "ik_metrics": res["ik_metrics"],
+                **({"head_sync": res["head_sync"]} if include_head else {}),
             }
         )
 
@@ -642,8 +757,8 @@ def export_raw_to_lerobot_v21(
         all_eidx.append(ep_idx_arr)
         all_gidx.append(idx_arr)
         all_tidx.append(task_idx_arr)
-        all_img_l.append(res["img_global_l"])
-        all_img_r.append(res["img_global_r"])
+        for key in video_keys:
+            image_samples[key].append(res["cameras"][key]["samples"])
 
     tasks_lines = [
         json.dumps({"task_index": idx, "task": t_str}, ensure_ascii=False)
@@ -665,12 +780,10 @@ def export_raw_to_lerobot_v21(
         "episode_index": _vector_stats(np.concatenate(all_eidx, axis=0)),
         "index": _vector_stats(np.concatenate(all_gidx, axis=0)),
         "task_index": _vector_stats(np.concatenate(all_tidx, axis=0)),
-        "observation.images.left_wrist": _image_stats_from_samples(
-            np.concatenate(all_img_l, axis=0), global_index
-        ),
-        "observation.images.right_wrist": _image_stats_from_samples(
-            np.concatenate(all_img_r, axis=0), global_index
-        ),
+        **{
+            key: _image_stats_from_samples(np.concatenate(samples, axis=0), global_index)
+            for key, samples in image_samples.items()
+        },
     }
     save_json_atomic(out_dir / "meta" / "stats.json", global_stats)
     save_json_atomic(
@@ -681,8 +794,20 @@ def export_raw_to_lerobot_v21(
         },
     )
 
-    h_l, w_l = ordered[0]["img_hw_l"]
-    h_r, w_r = ordered[0]["img_hw_r"]
+    video_features = {}
+    for key, (height, width) in camera_sizes.items():
+        video_features[key] = {
+            "dtype": "video",
+            "shape": [3, int(height), int(width)],
+            "names": ["channels", "height", "width"],
+            "info": {
+                "video.fps": int(fps),
+                "video.codec": "h264",
+                "video.pix_fmt": "yuv420p",
+                "video.is_depth_map": False,
+                "has_audio": False,
+            },
+        }
     n_eps = len(ordered)
     n_chunks = max(1, (n_eps + 999) // 1000)
     robot_type = f"dual_{robot}" if len(prof.active_sides) == 2 else robot
@@ -692,7 +817,7 @@ def export_raw_to_lerobot_v21(
         "total_episodes": n_eps,
         "total_frames": int(global_index),
         "total_tasks": len(tasks_map),
-        "total_videos": n_eps * 2,
+        "total_videos": n_eps * len(video_keys),
         "total_chunks": n_chunks,
         "chunks_size": 1000,
         "fps": int(fps),
@@ -705,30 +830,7 @@ def export_raw_to_lerobot_v21(
             "task_index": {"dtype": "int64", "shape": [1], "names": None},
             "observation.state": {"dtype": "float32", "shape": [dim], "names": feat_names},
             "action": {"dtype": "float32", "shape": [dim], "names": feat_names},
-            "observation.images.left_wrist": {
-                "dtype": "video",
-                "shape": [3, int(h_l), int(w_l)],
-                "names": ["channels", "height", "width"],
-                "info": {
-                    "video.fps": int(fps),
-                    "video.codec": "h264",
-                    "video.pix_fmt": "yuv420p",
-                    "video.is_depth_map": False,
-                    "has_audio": False,
-                },
-            },
-            "observation.images.right_wrist": {
-                "dtype": "video",
-                "shape": [3, int(h_r), int(w_r)],
-                "names": ["channels", "height", "width"],
-                "info": {
-                    "video.fps": int(fps),
-                    "video.codec": "h264",
-                    "video.pix_fmt": "yuv420p",
-                    "video.is_depth_map": False,
-                    "has_audio": False,
-                },
-            },
+            **video_features,
         },
         "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
         "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
@@ -745,6 +847,7 @@ def export_raw_to_lerobot_v21(
             "spatial_sha256": cal_meta.get("spatial_sha256"),
             "pika_tcp_sha256": cal_meta.get("pika_tcp_sha256"),
             "raw_source_dir": str(raw_dir),
+            **({"head_sync_max_age_and_skew_ms": _HEAD_SYNC_TOLERANCE_NS / 1e6} if include_head else {}),
         },
     }
     save_json_atomic(out_dir / "meta" / "info.json", info)
@@ -760,15 +863,8 @@ def export_raw_to_lerobot_v21(
         },
     )
 
-    elapsed = time.perf_counter() - t_start
-    print(
-        f"[DONE] Exported {n_eps} LeRobot v2.1 episode(s) ({global_index} frames) to {out_dir} in {elapsed:.1f}s",
-        flush=True,
-    )
     return {
-        "output_dir": str(out_dir),
         "total_episodes": n_eps,
         "total_frames": int(global_index),
         "excluded_raw_episodes": sorted(excl),
-        "elapsed_s": round(elapsed, 2),
     }

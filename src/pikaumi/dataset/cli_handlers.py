@@ -110,7 +110,7 @@ def dispatch_convert(args: argparse.Namespace) -> int:
             allow_flagged_episodes=bool(getattr(args, "allow_flagged_episodes", False)),
         )
         print(
-            f"[OK] Converted {info['num_episodes']} episode(s) to umi-delta (11D state / 14D action) -> {args.output_dir}"
+            f"[OK] Converted {info['num_episodes']} episode(s) to umi-delta (14D state / 14D action) -> {args.output_dir}"
         )
         return 0
 

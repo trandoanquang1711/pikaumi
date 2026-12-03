@@ -13,7 +13,7 @@ flowchart LR
     A["1. Calibrate (5 Layers)<br/>Vive · ChArUco · Hand-Eye<br/>TCP · Robot Table"] --> B["2. Capture (Docker ROS 1)<br/>Dual Pika Sense Raw<br/>Fisheye 30Hz + Vive + Jaw"]
     B --> C["3. QA & Retarget (C-STRO)<br/>Validate · Screen · Curate<br/>9 Robot Embodiments"]
     C --> D1["4a. LeRobot v2.1<br/>14D Joint Action<br/>Parquet + H.264 MP4"]
-    C --> D2["4b. LeRobot v3.0<br/>UMI Delta (11D/14D)<br/>or Canonical Joints"]
+    C --> D2["4b. LeRobot v3.0<br/>UMI Delta (14D/14D)<br/>or Canonical Joints"]
     D1 --> E["5. Sim & Real Execution<br/>PyBullet Review · Guarded CAN<br/>Replay · Teleop · Policy Bridge"]
     D2 --> E
 ```
@@ -66,7 +66,7 @@ Every calibration artifact carries SHA-256 provenance verified before dataset ex
 ### Layer 1 — Vive Lighthouse & Tracker Stability
 Run once whenever a Lighthouse base station is moved (never concurrently with `./pika sensors`):
 ```bash
-docker exec -it pika-ros bash -lc "survive-cli --force-calibrate"
+docker exec -it pika-ros bash -lc 'source /root/pika_ros/install/setup.bash && exec /root/pika_ros/install/lib/survive-cli --force-calibrate'
 ```
 
 ### Layer 2 & 3 — Fisheye Intrinsics, ChArUco Hand-Eye & Tabletop Session Frame
@@ -208,7 +208,7 @@ Run multi-robot QA & screening (optional before export):
 ## 4. Dataset Conversion
 
 ### Track A — Direct Parallel Export to LeRobot v2.1 (14D Joint Action)
-Directly converts raw Dual Pika episodes (`episode0/`, `episode1/`, ...) using verified 5-layer calibrations and C-STRO bimanual IK into a strict **LeRobot v2.1** dataset (Parquet with HuggingFace `FixedSizeList<float32>[14]` metadata + H.264 `yuv420p` 30 fps MP4 + full `meta/` stats):
+Directly converts raw Dual Pika episodes (`episode0/`, `episode1/`, ...) using Pika and table calibration with C-STRO bimanual IK. The **LeRobot v2.1** output stores 14D float32 Parquet, H.264 video at the requested FPS, and normalization statistics.
 
 ```bash
 ./pika convert-v21 /path/to/raw \
@@ -223,7 +223,11 @@ Directly converts raw Dual Pika episodes (`episode0/`, `episode1/`, ...) using v
   --require-physical-table
 ```
 
-### Track B — LeRobot v3.0 (`robot-joints` or `umi-delta` 11D/14D VLA)
+Add `--include-head` for episodes recorded with head RGB. At `--fps 60`, a 30 FPS head stream reuses source frames. Selection is causal and limits camera age and three-view skew to 40 ms. The original camera timestamps are stored per segment in `provenance/`.
+
+Choose a new or empty output directory for `convert-v21` and `convert --format umi-delta`. The exporter publishes the dataset after all files have been written.
+
+### Track B — LeRobot v3.0 (`robot-joints` or `umi-delta` 14D/14D VLA)
 ```bash
 # Canonical joint-space (for replay & joint-space policies)
 ./pika convert data/pika_curated \
@@ -232,9 +236,9 @@ Directly converts raw Dual Pika episodes (`episode0/`, `episode1/`, ...) using v
   --robot piper_pika \
   --solver cstro
 
-# Robot-free UMI relative-TCP / local-delta (for VISTA / pi0.5)
+# UMI table-frame TCP state and TCP-local delta action (for VISTA / pi0.5)
 ./pika convert data/pika_curated \
-  --output-dir data/umi_delta \
+  --output-dir data/umi_delta_state14d \
   --format umi-delta
 
 # Optional follower layout export
@@ -245,10 +249,11 @@ Directly converts raw Dual Pika episodes (`episode0/`, `episode1/`, ...) using v
 | Track | `observation.state` | `action` | Wrist Images |
 | :--- | :--- | :--- | :--- |
 | **`convert-v21` / `robot-joints`** | `(14,)` `[L_j1..6_rad, L_width_m, R_j1..6_rad, R_width_m]` | `(14,)` next absolute joint target `state[t+1]` | `observation.images.{left,right}_wrist` (`480×640`, unrectified fisheye RGB, H.264 `yuv420p`) |
-| **`umi-delta`** | `(11,)` Right TCP in Left TCP `[xyz, rot6d, w_L, w_R]` | `(14,)` `[L_delta6, w_L(t+1), R_delta6, w_R(t+1)]` | Same unrectified fisheye (`enable_fisheye=False` at train/eval) |
+| **`umi-delta`** | `(14,)` Table-frame `[L_xyz_m, L_rotvec_rad, w_L, R_xyz_m, R_rotvec_rad, w_R]` | `(14,)` `[L_delta6, w_L(t+1), R_delta6, w_R(t+1)]` | Same unrectified fisheye (`enable_fisheye=False` at train/eval) |
 
 - Always split `train/val` strictly by **`source_episode`** using `pika_source_reports.json` (never split segments of the same raw episode across train and val).
 - When training VLA policies on `umi-delta`, keep `--policy.use_delta_action=false` and `use_corr_state=false`.
+- Use 14D state normalization from the exported dataset. The legacy `pika policy-bridge` RPC still sends 11D observations.
 
 ---
 

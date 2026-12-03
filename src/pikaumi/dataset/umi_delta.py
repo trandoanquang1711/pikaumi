@@ -1,4 +1,4 @@
-"""`umi-delta` LeRobot v3.0 VLA exporter (`GEMINI.md` 11D relative TCP state + 14D local delta action)."""
+"""LeRobot UMI-Delta exporter with 14D table-frame TCP state and 14D local delta action."""
 
 from __future__ import annotations
 
@@ -24,6 +24,14 @@ from pikaumi.robots.utils import pose7_to_mat
 if HAS_PYARROW:
     import pyarrow as pa
     import pyarrow.parquet as pq
+
+
+UMI_DELTA_STATE_LAYOUT = "dual_tcp_table_xyz_rotvec_width"
+UMI_DELTA_STATE_NAMES = tuple(
+    f"{side}_{field}"
+    for side in ("left", "right")
+    for field in ("x_m", "y_m", "z_m", "rx_rad", "ry_rad", "rz_rad", "width_m")
+)
 
 
 def _compute_quantile_stats(arr: np.ndarray) -> dict[str, Any]:
@@ -86,10 +94,11 @@ def compute_umi_delta_tensors(
     left_widths_m: np.ndarray,
     right_widths_m: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute `GEMINI.md` bimanual VLA tensors over `T - 1` real transitions (Left-before-Right):
+    """Compute bimanual VLA tensors over `T - 1` real transitions (left before right).
 
-    - `observation.state` `(T - 1, 11)`: Right TCP in Left TCP frame
-      `[x, y, z (m), rot_col0 (3), rot_col1 (3), left_width_m, right_width_m]`.
+    - `observation.state` `(T - 1, 14)`: Each hand's current TCP in the shared
+      table frame, `[x_m, y_m, z_m, rx_rad, ry_rad, rz_rad, width_m]`.
+      Rotation is an axis-angle rotation vector.
     - `action` `(T - 1, 14)`: Left `[0:7]` then Right `[7:14]`, each
       `[dx_m, dy_m, dz_m, rx_rad, ry_rad, rz_rad, next_gripper_width_m]`
       where `dx..rz` are **TCP-local deltas in the frame at step `t`** (`T_t^{-1} T_{t+1}`)
@@ -98,33 +107,28 @@ def compute_umi_delta_tensors(
     T = len(left_tcp_poses7)
     if T < 2:
         raise ValueError(f"Need at least 2 frames to compute real transitions, got {T}")
+    if not (len(right_tcp_poses7) == len(left_widths_m) == len(right_widths_m) == T):
+        raise ValueError("TCP poses and gripper widths for both hands must have the same number of frames")
     N = T - 1
-    T_l = [pose7_to_mat(p) for p in left_tcp_poses7]
-    T_r = [pose7_to_mat(p) for p in right_tcp_poses7]
+    T_l = np.stack([pose7_to_mat(p) for p in left_tcp_poses7])
+    T_r = np.stack([pose7_to_mat(p) for p in right_tcp_poses7])
     wl = np.clip(np.asarray(left_widths_m, dtype=np.float64), 0.0, 0.10)
     wr = np.clip(np.asarray(right_widths_m, dtype=np.float64), 0.0, 0.10)
 
-    state_11d = np.zeros((N, 11), dtype=np.float32)
+    state_14d = np.zeros((N, len(UMI_DELTA_STATE_NAMES)), dtype=np.float32)
     action_14d = np.zeros((N, 14), dtype=np.float32)
 
-    for t in range(N):
-        T_rel = np.linalg.inv(T_l[t]) @ T_r[t]
-        state_11d[t, 0:3] = T_rel[:3, 3]
-        state_11d[t, 3:6] = T_rel[:3, 0]
-        state_11d[t, 6:9] = T_rel[:3, 1]
-        state_11d[t, 9] = wl[t]
-        state_11d[t, 10] = wr[t]
+    for offset, mats, widths in ((0, T_l, wl), (7, T_r, wr)):
+        state_14d[:, offset : offset + 3] = mats[:-1, :3, 3]
+        state_14d[:, offset + 3 : offset + 6] = Rotation.from_matrix(mats[:-1, :3, :3]).as_rotvec()
+        state_14d[:, offset + 6] = widths[:-1]
 
-        t_next = t + 1
-        for offset, mats, widths in ((0, T_l, wl), (7, T_r, wr)):
-            T_delta = np.linalg.inv(mats[t]) @ mats[t_next]
-            dx_local = T_delta[:3, 3]
-            rvec_local = Rotation.from_matrix(T_delta[:3, :3]).as_rotvec()
-            action_14d[t, offset : offset + 3] = dx_local
-            action_14d[t, offset + 3 : offset + 6] = rvec_local
-            action_14d[t, offset + 6] = widths[t_next]
+        deltas = np.linalg.inv(mats[:-1]) @ mats[1:]
+        action_14d[:, offset : offset + 3] = deltas[:, :3, 3]
+        action_14d[:, offset + 3 : offset + 6] = Rotation.from_matrix(deltas[:, :3, :3]).as_rotvec()
+        action_14d[:, offset + 6] = widths[1:]
 
-    return state_11d, action_14d
+    return state_14d, action_14d
 
 
 def export_umi_delta(
@@ -138,10 +142,31 @@ def export_umi_delta(
     max_sync_skew_s: float = 0.05,
 ) -> dict[str, Any]:
     """Export `pika_raw` dataset into LeRobot v3.0 `umi-delta` format with dropout splitting & strict raw-episode splits."""
+    from pikaumi.dataset.curation import stage_dataset_output
+
+    with stage_dataset_output(Path(output_dir)) as dst:
+        return _write_umi_delta(
+            Path(dataset_dir), dst,
+            val_fraction=val_fraction,
+            chunk_size=chunk_size,
+            allow_flagged_episodes=allow_flagged_episodes,
+            min_segment_seconds=min_segment_seconds,
+            max_sync_skew_s=max_sync_skew_s,
+        )
+
+
+def _write_umi_delta(
+    src: Path,
+    dst: Path,
+    *,
+    val_fraction: float,
+    chunk_size: int,
+    allow_flagged_episodes: bool,
+    min_segment_seconds: float,
+    max_sync_skew_s: float | None,
+) -> dict[str, Any]:
     from pikaumi.dataset.curation import _link_or_copy
 
-    src = Path(dataset_dir)
-    dst = Path(output_dir)
     (dst / "meta").mkdir(parents=True, exist_ok=True)
     (dst / "data").mkdir(parents=True, exist_ok=True)
 
@@ -198,7 +223,7 @@ def export_umi_delta(
         tcp_by_side, widths_by_side, ts_full = extract_episode_tcp_targets(src, old_idx)
 
         for seg_idx, (a, b) in enumerate(runs):
-            state_11d, action_14d = compute_umi_delta_tensors(
+            state_14d, action_14d = compute_umi_delta_tensors(
                 tcp_by_side["left"][a:b],
                 tcp_by_side["right"][a:b],
                 widths_by_side["left"][a:b],
@@ -206,7 +231,7 @@ def export_umi_delta(
             )
             ts = ts_full[a : b - 1] - ts_full[a]
             N = len(ts)
-            all_states.append(state_11d)
+            all_states.append(state_14d)
             all_actions.append(action_14d)
             raw_episode_groups.setdefault(src_ep_name, []).append(out_idx)
 
@@ -214,7 +239,7 @@ def export_umi_delta(
             np.savez_compressed(
                 dst / "data" / f"{stem}.npz",
                 timestamps_s=ts,
-                observation_state=state_11d,
+                observation_state=state_14d,
                 action=action_14d,
             )
             if HAS_PYARROW:
@@ -229,8 +254,12 @@ def export_umi_delta(
                         "task_index": np.full(N, task_idx, dtype=np.int64),
                         "timestamp": ts,
                         "next.done": done_flags,
-                        "observation.state": [r.tolist() for r in state_11d],
-                        "action": [r.tolist() for r in action_14d],
+                        "observation.state": pa.FixedSizeListArray.from_arrays(
+                            pa.array(state_14d.ravel(), type=pa.float32()), state_14d.shape[1]
+                        ),
+                        "action": pa.FixedSizeListArray.from_arrays(
+                            pa.array(action_14d.ravel(), type=pa.float32()), action_14d.shape[1]
+                        ),
                     }
                 )
                 chunk_dir = dst / "data" / f"chunk-{out_idx // 1000:03d}"
@@ -279,7 +308,7 @@ def export_umi_delta(
         save_json_atomic(dst / "meta" / "stats.json", stats)
         save_json_atomic(dst / "meta" / "abs_action_norm_stats.json", stats)
 
-    # Group strictly by raw episodeN (naturally sorted) so split segments never leak across train/val (`GEMINI.md`)
+    # Keep all segments from each raw episode in the same split.
     raw_names = sorted(raw_episode_groups.keys(), key=natural_sort_key)
     n_val = max(1, int(round(len(raw_names) * val_fraction))) if len(raw_names) >= 2 else 0
     val_raw = set(raw_names[-n_val:]) if n_val > 0 else set()
@@ -305,20 +334,8 @@ def export_umi_delta(
     features: dict[str, Any] = {
         "observation.state": {
             "dtype": "float32",
-            "shape": [11],
-            "names": [
-                "right_in_left_x_m",
-                "right_in_left_y_m",
-                "right_in_left_z_m",
-                "rot6d_c0x",
-                "rot6d_c0y",
-                "rot6d_c0z",
-                "rot6d_c1x",
-                "rot6d_c1y",
-                "rot6d_c1z",
-                "left_width_m",
-                "right_width_m",
-            ],
+            "shape": [len(UMI_DELTA_STATE_NAMES)],
+            "names": list(UMI_DELTA_STATE_NAMES),
         },
         "action": {
             "dtype": "float32",
@@ -339,6 +356,7 @@ def export_umi_delta(
     out_info = {
         "codebase_version": "v3.0",
         "format": "umi-delta",
+        "state_layout": UMI_DELTA_STATE_LAYOUT,
         "fps": fps,
         "num_episodes": len(out_episodes),
         "total_frames": sum(e["num_frames"] for e in out_episodes),
